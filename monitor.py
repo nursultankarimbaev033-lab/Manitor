@@ -10,7 +10,7 @@ BOT_TOKEN = os.environ["BOT_TOKEN"].strip()
 BIDS_CHANNEL = os.environ.get("AUCTION_BIDS_CHANNEL", os.environ.get("CHANNEL_ID", "@awmlove")).strip()
 ADMIN_CHAT_ID = os.environ.get("ADMIN_CHAT_ID", "").strip()
 MAX_PRICE_TON = float(os.environ.get("MAX_PRICE_TON", "0"))
-FRAGMENT_COLLECTION = os.environ["FRAGMENT_COLLECTION"].strip()
+FRAGMENT_COLLECTION = os.environ.get("FRAGMENT_COLLECTION", "").strip()
 TONAPI_KEY = os.environ.get("TONAPI_KEY", "").strip()
 CHECK_INTERVAL = int(os.environ.get("CHECK_INTERVAL", "5"))
 PORT = int(os.environ.get("PORT", "10000"))
@@ -181,36 +181,32 @@ def parse_auction_row(row_html: str) -> dict | None:
     if price_ton <= 0:
         return None
 
-    has_bid_tag = bool(
-        "top bid" in lower_row
-        or re.search(r"\b[1-9]\d*\s+bids?\b", lower_row)
-    )
-
     return {
         "clean_user": uname,
         "username": f"@{uname}",
         "price_ton": price_ton,
-        "has_bid_tag": has_bid_tag,
         "details_url": f"https://fragment.com/username/{uname}",
         "store_url": "https://fragment.com/",
     }
 
 
-async def fetch_html_auctions(session: aiohttp.ClientSession) -> dict[str, dict]:
+async def fetch_html_auctions(session: aiohttp.ClientSession) -> tuple[dict[str, dict], list[dict]]:
     headers = {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
-        "Accept": "text/html,application/xhtml+xml",
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "en-US,en;q=0.9",
         "Cache-Control": "no-cache",
     }
     auctions: dict[str, dict] = {}
+    recent_top: list[dict] = []
+
     urls = [
-        "https://fragment.com/?sort=recent&filter=auction",
-        "https://fragment.com/?sort=ending&filter=auction",
-        "https://fragment.com/?sort=listed&filter=auction",
-        "https://fragment.com/?sort=price_desc&filter=auction",
+        ("recent", "https://fragment.com/?sort=recent&filter=auction"),
+        ("ending", "https://fragment.com/?sort=ending&filter=auction"),
+        ("price_desc", "https://fragment.com/?sort=price_desc&filter=auction"),
     ]
 
-    for url in urls:
+    for tag, url in urls:
         try:
             async with session.get(url, headers=headers, timeout=15) as resp:
                 if resp.status != 200:
@@ -222,48 +218,23 @@ async def fetch_html_auctions(session: aiohttp.ClientSession) -> dict[str, dict]
             continue
 
         rows = re.findall(r"<tr[^>]*>(.*?)</tr>", html, flags=re.DOTALL)
-        for row in rows[:50]:
+        for idx, row in enumerate(rows[:50]):
             parsed = parse_auction_row(row)
             if not parsed:
                 continue
             uname = parsed["clean_user"]
+            if tag == "recent" and idx < 15:
+                recent_top.append(parsed)
             existing = auctions.get(uname)
             if not existing or parsed["price_ton"] > existing["price_ton"]:
                 auctions[uname] = parsed
 
-    return auctions
+    return auctions, recent_top
 
 
-async def resolve_nft_username(
-    session: aiohttp.ClientSession,
-    nft_address: str,
-    headers: dict,
-    cache: dict[str, str],
-) -> str:
-    if not nft_address:
-        return ""
-    if nft_address in cache:
-        return cache[nft_address]
-    try:
-        async with session.get(
-            f"https://tonapi.io/v2/nfts/{nft_address}",
-            headers=headers,
-            timeout=10,
-        ) as resp:
-            if resp.status != 200:
-                cache[nft_address] = ""
-                return ""
-            data = await resp.json()
-        meta = data.get("metadata") or {}
-        name = (data.get("dns") or meta.get("name") or "").strip().lstrip("@").lower()
-        cache[nft_address] = name
-        return name
-    except Exception:
-        cache[nft_address] = ""
-        return ""
-
-
-async def fetch_ton_bids(session: aiohttp.ClientSession, nft_cache: dict[str, str]) -> list[dict]:
+async def fetch_ton_bids(session: aiohttp.ClientSession) -> list[dict]:
+    if not FRAGMENT_COLLECTION:
+        return []
     headers = {"Accept": "application/json"}
     if TONAPI_KEY:
         headers["Authorization"] = f"Bearer {TONAPI_KEY}"
@@ -299,16 +270,6 @@ async def fetch_ton_bids(session: aiohttp.ClientSession, nft_cache: dict[str, st
                 m = re.search(r"@([a-zA-Z0-9_]{4,32})", comment)
                 if m:
                     raw_name = m.group(1)
-
-            if not raw_name:
-                nft_addr = (
-                    nft_obj.get("address")
-                    or (sc.get("contract") or {}).get("address")
-                    or (ton_tr.get("recipient") or {}).get("address")
-                    or ""
-                )
-                if nft_addr and nft_addr != FRAGMENT_COLLECTION:
-                    raw_name = await resolve_nft_username(session, nft_addr, headers, nft_cache)
 
             if not raw_name:
                 continue
@@ -412,7 +373,7 @@ async def monitor_loop() -> None:
     ton_events: set[str] = set(state["ton_events"])
     last_update_id: int = state["last_update_id"]
     first_boot = len(bid_prices) == 0 and len(ton_events) == 0
-    nft_cache: dict[str, str] = {}
+    loops = 0
 
     log(f"Live Auction Bids Monitor started -> channel: {BIDS_CHANNEL}")
     async with aiohttp.ClientSession() as session:
@@ -420,9 +381,13 @@ async def monitor_loop() -> None:
 
         while True:
             try:
+                loops += 1
                 last_update_id = await handle_telegram_updates(session, last_update_id)
-                html_auctions = await fetch_html_auctions(session)
-                ton_bids = await fetch_ton_bids(session, nft_cache)
+                html_auctions, recent_top = await fetch_html_auctions(session)
+                ton_bids = await fetch_ton_bids(session)
+
+                if loops % 12 == 1:
+                    log(f"Heartbeat: auctions={len(html_auctions)}, recent_top={len(recent_top)}, tracked={len(bid_prices)}")
 
                 if first_boot:
                     for uname, item in html_auctions.items():
@@ -435,17 +400,24 @@ async def monitor_loop() -> None:
                     await asyncio.sleep(CHECK_INTERVAL)
                     continue
 
+                # 1. sort=recent tepasida paydo bo'lgan yangi auktsion stavkalari
+                for item in reversed(recent_top):
+                    uname = item["clean_user"]
+                    price = item["price_ton"]
+                    prev_price = bid_prices.get(uname)
+                    if prev_price is None:
+                        bid_prices[uname] = price
+                        target, is_cheap = get_target_chat(price)
+                        await send_bid_alert(session, target, item, prev_price=None, is_cheap=is_cheap)
+                        log(f"NEW RECENT BID -> {target}: @{uname} ({price:g} TON)")
+                        await asyncio.sleep(0.3)
+
+                # 2. Kuzatilayotgan barcha auktsionlarda narx ko'tarilishi (bid raised)
                 for uname, item in html_auctions.items():
                     price = item["price_ton"]
                     prev_price = bid_prices.get(uname)
-
                     if prev_price is None:
                         bid_prices[uname] = price
-                        if item["has_bid_tag"]:
-                            target, is_cheap = get_target_chat(price)
-                            await send_bid_alert(session, target, item, prev_price=None, is_cheap=is_cheap)
-                            log(f"FIRST BID -> {target}: @{uname} ({price:g} TON)")
-                            await asyncio.sleep(0.3)
                     elif price > prev_price + 1e-9:
                         bid_prices[uname] = price
                         target, is_cheap = get_target_chat(price)
@@ -453,6 +425,7 @@ async def monitor_loop() -> None:
                         log(f"BID RAISED -> {target}: @{uname} ({prev_price:g} -> {price:g} TON)")
                         await asyncio.sleep(0.3)
 
+                # 3. TON blokcheyn eventlari
                 for tb in reversed(ton_bids):
                     ev_id = tb["event_id"]
                     if ev_id in ton_events:
