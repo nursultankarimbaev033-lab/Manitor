@@ -7,17 +7,11 @@ import aiohttp
 from aiohttp import web
 
 BOT_TOKEN = os.environ["BOT_TOKEN"].strip()
-# Stavkalar (bids) -> @awmlove
 AUCTION_BIDS_CHANNEL = os.environ.get("AUCTION_BIDS_CHANNEL", "@awmlove").strip()
-FRAGMENT_COLLECTION = os.environ.get(
-    "FRAGMENT_COLLECTION",
-    "EQCA14o1-de8aiPi4QWNz9gmxGeVn7oAChqsHM_-D6wKzOek",
-).strip()
-TONAPI_KEY = os.environ.get("TONAPI_KEY", "").strip()
 ADMIN_CHAT_ID = os.environ.get("ADMIN_CHAT_ID", "").strip()
-MAX_PRICE_TON = float(os.environ.get("MAX_PRICE_TON", "0"))
-CHECK_INTERVAL = int(os.environ.get("CHECK_INTERVAL", "5"))
-PORT = int(os.environ.get("PORT", "10000"))
+MAX_PRICE_TON = float(os.environ.get("MAX_PRICE_TON", "0") or "0")
+CHECK_INTERVAL = int(os.environ.get("CHECK_INTERVAL", "5") or "5")
+PORT = int(os.environ.get("PORT", "10000") or "10000")
 
 STATE_FILE = Path("auction_state.json")
 TELEGRAM_API = f"https://api.telegram.org/bot{BOT_TOKEN}"
@@ -34,43 +28,35 @@ def get_target_chat(price_ton: float) -> tuple[str, bool]:
 
 def load_state() -> dict:
     if not STATE_FILE.exists():
-        return {"listed_seen": [], "bid_prices": {}, "ton_events": [], "last_update_id": 0}
+        return {"bid_prices": {}, "last_update_id": 0}
     try:
         data = json.loads(STATE_FILE.read_text(encoding="utf-8"))
         return {
-            "listed_seen": data.get("listed_seen", []),
-            "bid_prices": data.get("bid_prices", {}),
-            "ton_events": data.get("ton_events", []),
-            "last_update_id": data.get("last_update_id", 0),
+            "bid_prices": {k: float(v) for k, v in (data.get("bid_prices") or {}).items()},
+            "last_update_id": int(data.get("last_update_id") or 0),
         }
     except Exception:
-        return {"listed_seen": [], "bid_prices": {}, "ton_events": [], "last_update_id": 0}
+        return {"bid_prices": {}, "last_update_id": 0}
 
 
-def save_state(
-    listed_seen: set[str],
-    bid_prices: dict[str, float],
-    ton_events: set[str],
-    last_update_id: int,
-) -> None:
-    trimmed_listed = list(listed_seen)[-6000:]
-    trimmed_ton = list(ton_events)[-4000:]
-    if len(bid_prices) > 6000:
-        keys = list(bid_prices.keys())[-6000:]
+def save_state(bid_prices: dict[str, float], last_update_id: int) -> None:
+    if len(bid_prices) > 8000:
+        keys = list(bid_prices.keys())[-8000:]
         bid_prices = {k: bid_prices[k] for k in keys}
-    STATE_FILE.write_text(
-        json.dumps(
-            {
-                "listed_seen": trimmed_listed,
-                "bid_prices": bid_prices,
-                "ton_events": trimmed_ton,
-                "last_update_id": last_update_id,
-            },
-            ensure_ascii=False,
-            indent=2,
-        ),
-        encoding="utf-8",
-    )
+    try:
+        STATE_FILE.write_text(
+            json.dumps(
+                {
+                    "bid_prices": bid_prices,
+                    "last_update_id": last_update_id,
+                },
+                ensure_ascii=False,
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+    except Exception as e:
+        log(f"State save warning: {e}")
 
 
 async def send_start_menu(session: aiohttp.ClientSession, chat_id: int) -> None:
@@ -179,8 +165,10 @@ async def handle_telegram_updates(session: aiohttp.ClientSession, last_update_id
 
 
 def parse_row(row_html: str) -> dict | None:
-    lower_row = row_html.lower()
-    if "for sale" in lower_row:
+    clean_text = re.sub(r"<[^>]+>", " ", row_html)
+    clean_text = re.sub(r"\s+", " ", clean_text).strip().lower()
+
+    if "for sale" in clean_text or "sold" in clean_text or "unavailable" in clean_text:
         return None
 
     user_match = re.search(r'href="/username/([a-zA-Z0-9_]+)"', row_html)
@@ -189,11 +177,16 @@ def parse_row(row_html: str) -> dict | None:
 
     price_match = re.search(r'class="[^"]*tm-value[^"]*"[^>]*>\s*([\d,\.]+)\s*<', row_html)
     if not price_match:
-        price_match = re.search(r'tm-value[^>]*>([\d,\.]+)<', row_html)
+        price_match = re.search(r'tm-value[^>]*>\s*([\d,\.]+)\s*<', row_html)
+    if not price_match:
+        price_match = re.search(r"\b([\d,]+(?:\.\d+)?)\s*(?:ton|top bid|minimum bid)", clean_text)
     if not price_match:
         return None
 
     uname = user_match.group(1).lower()
+    if uname == "xxxtez":
+        return None
+
     try:
         price_ton = float(price_match.group(1).replace(",", "").strip())
     except ValueError:
@@ -201,9 +194,9 @@ def parse_row(row_html: str) -> dict | None:
     if price_ton <= 0:
         return None
 
-    has_bid_tag = bool(
-        "top bid" in lower_row
-        or re.search(r"\b[1-9]\d*\s+bids?\b", lower_row)
+    has_bid_tag = (
+        ("top bid" in clean_text or bool(re.search(r"\b[1-9]\d*\s+bids?\b", clean_text)))
+        and "minimum bid" not in clean_text
     )
 
     return {
@@ -216,10 +209,11 @@ def parse_row(row_html: str) -> dict | None:
     }
 
 
-async def fetch_page_rows(session: aiohttp.ClientSession, url: str, limit: int = 30) -> list[dict]:
+async def fetch_page_rows(session: aiohttp.ClientSession, url: str, limit: int = 40) -> list[dict]:
     headers = {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
-        "Accept": "text/html,application/xhtml+xml",
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "en-US,en;q=0.9",
         "Cache-Control": "no-cache",
     }
     try:
@@ -232,7 +226,7 @@ async def fetch_page_rows(session: aiohttp.ClientSession, url: str, limit: int =
         log(f"Fetch error ({url}): {e}")
         return []
 
-    rows = re.findall(r"<tr[^>]*>(.*?)</tr>", html, flags=re.DOTALL)
+    rows = re.findall(r"<tr\b[^>]*>(.*?)</tr>", html, flags=re.DOTALL)
     items: list[dict] = []
     for row in rows:
         parsed = parse_row(row)
@@ -241,55 +235,6 @@ async def fetch_page_rows(session: aiohttp.ClientSession, url: str, limit: int =
             if len(items) >= limit:
                 break
     return items
-
-
-async def fetch_ton_live_bids(session: aiohttp.ClientSession) -> list[dict]:
-    headers = {"Accept": "application/json"}
-    if TONAPI_KEY:
-        headers["Authorization"] = f"Bearer {TONAPI_KEY}"
-
-    url = f"https://tonapi.io/v2/accounts/{FRAGMENT_COLLECTION}/events?limit=20"
-    try:
-        async with session.get(url, headers=headers, timeout=12) as resp:
-            if resp.status != 200:
-                return []
-            data = await resp.json()
-    except Exception:
-        return []
-
-    bids: list[dict] = []
-    for ev in data.get("events", []):
-        event_id = ev.get("event_id", "")
-        if not event_id:
-            continue
-        for action in ev.get("actions", []):
-            sc = action.get("SmartContractExec") or {}
-            nft_p = action.get("NftPurchase") or {}
-            nft_t = action.get("NftItemTransfer") or {}
-            nft_obj = nft_p.get("nft") or nft_t.get("nft") or {}
-            meta = nft_obj.get("metadata") or {}
-            raw_name = (nft_obj.get("dns") or meta.get("name") or "").strip()
-            if not raw_name:
-                continue
-
-            clean_user = raw_name.lstrip("@").lower()
-            amount_obj = nft_p.get("amount") or {}
-            nano = float(amount_obj.get("value") or sc.get("ton_attached") or 0)
-            price_ton = nano / 1_000_000_000
-            if price_ton < 1:
-                continue
-
-            bids.append(
-                {
-                    "event_id": event_id,
-                    "clean_user": clean_user,
-                    "username": f"@{clean_user}",
-                    "price_ton": round(price_ton, 2),
-                    "details_url": f"https://fragment.com/username/{clean_user}",
-                    "store_url": "https://fragment.com/",
-                }
-            )
-    return bids
 
 
 def format_post(ev: dict, prev_price: float | None = None, is_cheap: bool = False) -> str:
@@ -358,13 +303,9 @@ async def verify_and_ping_channel(session: aiohttp.ClientSession) -> None:
 
 async def monitor_loop() -> None:
     state = load_state()
-    listed_seen: set[str] = set(state["listed_seen"])
-    bid_prices: dict[str, float] = {
-        k: float(v) for k, v in (state.get("bid_prices") or {}).items()
-    }
-    ton_events: set[str] = set(state["ton_events"])
+    bid_prices: dict[str, float] = state["bid_prices"]
     last_update_id: int = state["last_update_id"]
-    first_boot = len(listed_seen) == 0 and len(bid_prices) == 0
+    first_boot = len(bid_prices) == 0
 
     log(f"Fragment Live Bids Monitor started -> {AUCTION_BIDS_CHANNEL}")
     async with aiohttp.ClientSession() as session:
@@ -374,68 +315,58 @@ async def monitor_loop() -> None:
             try:
                 last_update_id = await handle_telegram_updates(session, last_update_id)
 
+                recent_items = await fetch_page_rows(
+                    session,
+                    "https://fragment.com/?sort=recent&filter=auction",
+                    limit=40,
+                )
                 listed_items = await fetch_page_rows(
                     session,
                     "https://fragment.com/?sort=listed&filter=auction",
-                    limit=15,
+                    limit=25,
                 )
                 ending_items = await fetch_page_rows(
                     session,
                     "https://fragment.com/?sort=ending&filter=auction",
-                    limit=35,
+                    limit=40,
                 )
                 price_desc_items = await fetch_page_rows(
                     session,
                     "https://fragment.com/?sort=price_desc&filter=auction",
-                    limit=25,
+                    limit=30,
                 )
-                ton_bids = await fetch_ton_live_bids(session)
 
-                all_bid_candidates: dict[str, dict] = {}
-                for it in listed_items + ending_items + price_desc_items:
+                all_candidates: dict[str, dict] = {}
+                for it in recent_items + listed_items + ending_items + price_desc_items:
                     u = it["clean_user"]
-                    ex = all_bid_candidates.get(u)
+                    ex = all_candidates.get(u)
                     if not ex or it["price_ton"] > ex["price_ton"]:
-                        all_bid_candidates[u] = it
+                        all_candidates[u] = it
 
-                if first_boot:
-                    for it in listed_items:
-                        listed_seen.add(it["clean_user"])
-                    for u, it in all_bid_candidates.items():
+                if first_boot and all_candidates:
+                    for u, it in all_candidates.items():
                         bid_prices[u] = it["price_ton"]
-                    for tb in ton_bids:
-                        ton_events.add(tb["event_id"])
                     first_boot = False
-                    save_state(listed_seen, bid_prices, ton_events, last_update_id)
-                    log(
-                        f"Baseline saved: {len(listed_seen)} listed, {len(bid_prices)} tracked auctions."
-                    )
+                    save_state(bid_prices, last_update_id)
+                    log(f"Baseline saved: {len(bid_prices)} tracked auctions.")
                     await asyncio.sleep(CHECK_INTERVAL)
                     continue
 
-                for it in reversed(listed_items):
-                    uname = it["clean_user"]
-                    if uname not in listed_seen:
-                        listed_seen.add(uname)
-                    if uname not in bid_prices:
-                        bid_prices[uname] = it["price_ton"]
-
-                # 1) STAVKA KO'TARILISHI (HTML) -> @awmlove
-                for uname, it in all_bid_candidates.items():
+                for u, it in all_candidates.items():
                     price = it["price_ton"]
-                    prev_price = bid_prices.get(uname)
+                    prev_price = bid_prices.get(u)
 
                     if prev_price is None:
-                        bid_prices[uname] = price
-                        if it["has_bid_tag"] and uname in listed_seen:
+                        bid_prices[u] = price
+                        if it["has_bid_tag"]:
                             target, is_cheap = get_target_chat(price)
                             await send_post(session, target, it, prev_price=None, is_cheap=is_cheap)
-                            log(f"FIRST BID -> {target}: @{uname} ({price:g} TON)")
+                            log(f"FIRST BID -> {target}: @{u} ({price:g} TON)")
                             await asyncio.sleep(0.3)
                         continue
 
                     if price > prev_price + 1e-9:
-                        bid_prices[uname] = price
+                        bid_prices[u] = price
                         target, is_cheap = get_target_chat(price)
                         await send_post(
                             session,
@@ -444,32 +375,10 @@ async def monitor_loop() -> None:
                             prev_price=prev_price,
                             is_cheap=is_cheap,
                         )
-                        log(f"BID UP -> {target}: @{uname} ({prev_price:g} -> {price:g} TON)")
+                        log(f"BID UP -> {target}: @{u} ({prev_price:g} -> {price:g} TON)")
                         await asyncio.sleep(0.3)
 
-                # 2) TON BLOKCHEYN JONLI STAVKALAR -> @awmlove
-                for tb in reversed(ton_bids):
-                    ev_id = tb["event_id"]
-                    if ev_id in ton_events:
-                        continue
-                    ton_events.add(ev_id)
-                    uname = tb["clean_user"]
-                    price = tb["price_ton"]
-                    prev_p = bid_prices.get(uname)
-                    if prev_p is None or price > prev_p + 1e-9:
-                        bid_prices[uname] = price
-                        target, is_cheap = get_target_chat(price)
-                        await send_post(
-                            session,
-                            target,
-                            tb,
-                            prev_price=prev_p,
-                            is_cheap=is_cheap,
-                        )
-                        log(f"TON LIVE BID -> {target}: @{uname} ({price:g} TON)")
-                        await asyncio.sleep(0.3)
-
-                save_state(listed_seen, bid_prices, ton_events, last_update_id)
+                save_state(bid_prices, last_update_id)
             except Exception as e:
                 log(f"Monitor error: {e}")
 
