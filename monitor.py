@@ -10,10 +10,7 @@ BOT_TOKEN = os.environ["BOT_TOKEN"].strip()
 BIDS_CHANNEL = os.environ.get("AUCTION_BIDS_CHANNEL", "@awmlove").strip()
 ADMIN_CHAT_ID = os.environ.get("ADMIN_CHAT_ID", "").strip()
 MAX_PRICE_TON = float(os.environ.get("MAX_PRICE_TON", "0"))
-FRAGMENT_COLLECTION = os.environ.get(
-    "FRAGMENT_COLLECTION",
-    "EQCA14o1-de8aiPi4QWNz9gmxGeVn7oAChqsHM_-D6wKzOek",
-).strip()
+FRAGMENT_COLLECTION = os.environ.get("FRAGMENT_COLLECTION", "").strip()
 TONAPI_KEY = os.environ.get("TONAPI_KEY", "").strip()
 CHECK_INTERVAL = int(os.environ.get("CHECK_INTERVAL", "5"))
 PORT = int(os.environ.get("PORT", "10000"))
@@ -79,6 +76,9 @@ async def resolve_nft_name(
 
 
 async def fetch_tonapi_bids(session: aiohttp.ClientSession, nft_cache: dict[str, str]) -> list[dict]:
+    if not FRAGMENT_COLLECTION or not re.match(r"^[EUk0-9a-zA-Z_-]{40,66}$", FRAGMENT_COLLECTION):
+        return []
+
     headers = {"Accept": "application/json"}
     if TONAPI_KEY:
         headers["Authorization"] = f"Bearer {TONAPI_KEY}"
@@ -87,7 +87,8 @@ async def fetch_tonapi_bids(session: aiohttp.ClientSession, nft_cache: dict[str,
     try:
         async with session.get(url, headers=headers, timeout=12) as resp:
             if resp.status != 200:
-                log(f"TonAPI HTTP {resp.status}")
+                body = await resp.text()
+                log(f"TonAPI HTTP {resp.status}: {body[:120]}")
                 return []
             data = await resp.json()
     except Exception as e:
@@ -278,7 +279,7 @@ async def monitor_loop() -> None:
     nft_cache: dict[str, str] = {}
     loops = 0
 
-    log(f"Started -> channel={BIDS_CHANNEL}, collection={FRAGMENT_COLLECTION}")
+    log(f"Started -> channel={BIDS_CHANNEL}, collection={FRAGMENT_COLLECTION or 'NONE'}")
     async with aiohttp.ClientSession() as session:
         await ping_channel(session)
 
