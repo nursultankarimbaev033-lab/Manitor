@@ -30,19 +30,18 @@ def get_target_chat(price_ton: float) -> tuple[str, bool]:
 
 def load_state() -> dict:
     if not STATE_FILE.exists():
-        return {"bid_prices": {}, "ton_events": [], "last_update_id": 0}
+        return {"bid_prices": {}, "ton_events": []}
     try:
         data = json.loads(STATE_FILE.read_text(encoding="utf-8"))
         return {
             "bid_prices": data.get("bid_prices", {}),
             "ton_events": data.get("ton_events", []),
-            "last_update_id": data.get("last_update_id", 0),
         }
     except Exception:
-        return {"bid_prices": {}, "ton_events": [], "last_update_id": 0}
+        return {"bid_prices": {}, "ton_events": []}
 
 
-def save_state(bid_prices: dict[str, float], ton_events: set[str], last_update_id: int) -> None:
+def save_state(bid_prices: dict[str, float], ton_events: set[str]) -> None:
     trimmed_ton = list(ton_events)[-5000:]
     if len(bid_prices) > 8000:
         keys = list(bid_prices.keys())[-8000:]
@@ -52,110 +51,12 @@ def save_state(bid_prices: dict[str, float], ton_events: set[str], last_update_i
             {
                 "bid_prices": bid_prices,
                 "ton_events": trimmed_ton,
-                "last_update_id": last_update_id,
             },
             ensure_ascii=False,
             indent=2,
         ),
         encoding="utf-8",
     )
-
-
-async def send_start_menu(session: aiohttp.ClientSession, chat_id: int) -> None:
-    payload = {
-        "chat_id": chat_id,
-        "text": (
-            "👋 Welcome to Fragment Live Auction Bids! 🔥\n\n"
-            f"📢 Please subscribe to {BIDS_CHANNEL} to get instant alerts whenever a new bid is placed."
-        ),
-        "reply_markup": {
-            "inline_keyboard": [
-                [{"text": "🔥 Join @awmlove", "url": "https://t.me/awmlove"}],
-                [{"text": "✅ Check Subscription", "callback_data": "check_sub"}],
-            ]
-        },
-    }
-    async with session.post(f"{TELEGRAM_API}/sendMessage", json=payload, timeout=15):
-        pass
-
-
-async def is_user_subscribed(session: aiohttp.ClientSession, user_id: int, channel: str) -> bool:
-    try:
-        async with session.get(
-            f"{TELEGRAM_API}/getChatMember",
-            params={"chat_id": channel, "user_id": user_id},
-            timeout=10,
-        ) as resp:
-            data = await resp.json()
-        if not data.get("ok"):
-            return False
-        status = (data.get("result") or {}).get("status", "")
-        return status in {"creator", "administrator", "member", "restricted"}
-    except Exception:
-        return False
-
-
-async def handle_telegram_updates(session: aiohttp.ClientSession, last_update_id: int) -> int:
-    url = f"{TELEGRAM_API}/getUpdates"
-    params = {"offset": last_update_id + 1, "timeout": 1}
-    try:
-        async with session.get(url, params=params, timeout=15) as resp:
-            data = await resp.json()
-    except Exception:
-        return last_update_id
-
-    if not data.get("ok"):
-        return last_update_id
-
-    for update in data.get("result", []):
-        upd_id = update.get("update_id", last_update_id)
-        if upd_id > last_update_id:
-            last_update_id = upd_id
-
-        message = update.get("message") or {}
-        text = (message.get("text") or "").strip()
-        chat = message.get("chat") or {}
-        chat_id = chat.get("id")
-
-        if chat_id and chat.get("type") == "private" and text.startswith("/start"):
-            await send_start_menu(session, chat_id)
-
-        callback = update.get("callback_query") or {}
-        if callback.get("data") == "check_sub":
-            cb_id = callback.get("id")
-            from_user = callback.get("from") or {}
-            user_id = from_user.get("id")
-            cb_chat_id = ((callback.get("message") or {}).get("chat") or {}).get("id")
-
-            sub = await is_user_subscribed(session, user_id, BIDS_CHANNEL) if user_id else False
-
-            if cb_id:
-                await session.post(
-                    f"{TELEGRAM_API}/answerCallbackQuery",
-                    json={
-                        "callback_query_id": cb_id,
-                        "text": "Subscribed to @awmlove!" if sub else "Please subscribe to @awmlove first.",
-                        "show_alert": not sub,
-                    },
-                    timeout=10,
-                )
-
-            if cb_chat_id and sub:
-                await session.post(
-                    f"{TELEGRAM_API}/sendMessage",
-                    json={
-                        "chat_id": cb_chat_id,
-                        "text": "✅ You are subscribed to @awmlove! 🔥\n\nLive auction bids will appear there.",
-                        "reply_markup": {
-                            "inline_keyboard": [
-                                [{"text": "🔥 Open @awmlove", "url": "https://t.me/awmlove"}]
-                            ]
-                        },
-                    },
-                    timeout=15,
-                )
-
-    return last_update_id
 
 
 def parse_auction_row(row_html: str) -> dict | None:
@@ -243,11 +144,9 @@ async def fetch_ton_bids(session: aiohttp.ClientSession) -> list[dict]:
     try:
         async with session.get(url, headers=headers, timeout=12) as resp:
             if resp.status != 200:
-                log(f"TonAPI HTTP {resp.status}")
                 return []
             data = await resp.json()
-    except Exception as e:
-        log(f"TonAPI error: {e}")
+    except Exception:
         return []
 
     results: list[dict] = []
@@ -371,9 +270,7 @@ async def monitor_loop() -> None:
         k: float(v) for k, v in (state.get("bid_prices") or {}).items()
     }
     ton_events: set[str] = set(state["ton_events"])
-    last_update_id: int = state["last_update_id"]
     first_boot = len(bid_prices) == 0 and len(ton_events) == 0
-    loops = 0
 
     log(f"Live Auction Bids Monitor started -> channel: {BIDS_CHANNEL}")
     async with aiohttp.ClientSession() as session:
@@ -381,13 +278,8 @@ async def monitor_loop() -> None:
 
         while True:
             try:
-                loops += 1
-                last_update_id = await handle_telegram_updates(session, last_update_id)
                 html_auctions, recent_top = await fetch_html_auctions(session)
                 ton_bids = await fetch_ton_bids(session)
-
-                if loops % 12 == 1:
-                    log(f"Heartbeat: auctions={len(html_auctions)}, recent_top={len(recent_top)}, tracked={len(bid_prices)}")
 
                 if first_boot:
                     for uname, item in html_auctions.items():
@@ -395,12 +287,11 @@ async def monitor_loop() -> None:
                     for tb in ton_bids:
                         ton_events.add(tb["event_id"])
                     first_boot = False
-                    save_state(bid_prices, ton_events, last_update_id)
+                    save_state(bid_prices, ton_events)
                     log(f"Baseline saved ({len(bid_prices)} auctions). Watching for new bids...")
                     await asyncio.sleep(CHECK_INTERVAL)
                     continue
 
-                # 1. sort=recent tepasida paydo bo'lgan yangi auktsion stavkalari
                 for item in reversed(recent_top):
                     uname = item["clean_user"]
                     price = item["price_ton"]
@@ -409,10 +300,9 @@ async def monitor_loop() -> None:
                         bid_prices[uname] = price
                         target, is_cheap = get_target_chat(price)
                         await send_bid_alert(session, target, item, prev_price=None, is_cheap=is_cheap)
-                        log(f"NEW RECENT BID -> {target}: @{uname} ({price:g} TON)")
+                        log(f"NEW BID -> {target}: @{uname} ({price:g} TON)")
                         await asyncio.sleep(0.3)
 
-                # 2. Kuzatilayotgan barcha auktsionlarda narx ko'tarilishi (bid raised)
                 for uname, item in html_auctions.items():
                     price = item["price_ton"]
                     prev_price = bid_prices.get(uname)
@@ -425,7 +315,6 @@ async def monitor_loop() -> None:
                         log(f"BID RAISED -> {target}: @{uname} ({prev_price:g} -> {price:g} TON)")
                         await asyncio.sleep(0.3)
 
-                # 3. TON blokcheyn eventlari
                 for tb in reversed(ton_bids):
                     ev_id = tb["event_id"]
                     if ev_id in ton_events:
@@ -442,7 +331,7 @@ async def monitor_loop() -> None:
                         log(f"TON BID -> {target}: @{uname} ({price:g} TON)")
                         await asyncio.sleep(0.3)
 
-                save_state(bid_prices, ton_events, last_update_id)
+                save_state(bid_prices, ton_events)
             except Exception as e:
                 log(f"Monitor error: {e}")
 
